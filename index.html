@@ -250,10 +250,9 @@ textarea{height:170px;resize:vertical}
 </main>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 {
-const RUM=new URLSearchParams(location.search).get("rum");let CODE=null,peer=null,conn=null;const conns=new Set();
+const RUM=new URLSearchParams(location.search).get("rum");let CODE=null,link=null;const players=new Map();
 const NAMES=["Mette","Jonas","Sofie","Lars","Camilla","Rasmus","Ida","Mikkel","Louise","Anders","Freja","Kasper","Maja","Henrik","Nanna"];
 const COLORS=["#f2c14e","#ff8fa0","#8fe3c0","#ffd7a1","#a8d8ff","#e6b8ff","#ffb37a","#c9f08a"];
 const DECK=[
@@ -358,45 +357,53 @@ function handleReq(pl,q){
 
 /* gem, send og modtag */
 function wire(){const o={...S,sentAt:Date.now()};let j=JSON.stringify(o);if(j.length>3800){o.log=S.log.slice(0,4);j=JSON.stringify(o)}if(j.length>3800){o.log=[];}return o}
-function emitState(){if(role!=="host")return;const m={type:"state",s:wire()};conns.forEach(c=>{try{if(c.open)c.send(m)}catch(e){}})}
+function emitState(){if(role!=="host"||!link)return;const m={type:"state",s:wire()};players.forEach((v,src)=>link.send(src,m))}
 function commit(){if(role!=="player")ls.set("julepakkeleg-v2",JSON.stringify(S));emitState();render()}
 function onState(d){if(role!=="player")return;if(!d||!Array.isArray(d.players))return;clockOff=Date.now()-(+d.sentAt||Date.now());S=d;waiting=false;remap();render()}
 function remap(){if(!S)return;const old=me;if(myName){const i=S.players.findIndex(p=>p.name===myName);me=i>=0?i:null}else me=null;if(me!==old||!sentOnce){sentOnce=true;sendPresence()}}
 let sentOnce=false;
-function sendPresence(){if(role==="player"&&conn&&conn.open)try{conn.send({type:"hello",me})}catch(e){}}
+function sendPresence(){if(role==="player"&&link)link.send(HOST(),{type:"hello",me})}
 let lastReq=null;
-function request(a,t){if(!conn||!conn.open||me==null)return;reqN++;try{conn.send({type:"req",me,n:reqN,a,t:t==null?null:t})}catch(e){};waiting=true;render();setTimeout(()=>{if(waiting){waiting=false;render()}},5000)}
-function updateOn(){if(role!=="host"||!S)return;const on=new Set();conns.forEach(c=>{if(c.open&&typeof c.me==="number")on.add(c.me)});const arr=[...on].sort((a,b)=>a-b);if(JSON.stringify(arr)!==JSON.stringify(S.on||[])){S.on=arr;commit()}}
-function onConn(c){conns.add(c);
- c.on("open",()=>{try{c.send({type:"state",s:wire()})}catch(e){}});
- c.on("data",d=>{if(!d||typeof d!=="object")return;if(typeof d.me==="number"||d.me===null)c.me=d.me;
-  if(d.type==="req"&&typeof d.n==="number"&&d.n>(c.n||0)){c.n=d.n;handleReq(d.me,d)}updateOn()});
- const bye=()=>{conns.delete(c);updateOn()};c.on("close",bye);c.on("error",bye)}
+function request(a,t){if(!link||me==null)return;reqN++;link.send(HOST(),{type:"req",me,n:reqN,a,t:t==null?null:t});waiting=true;render();setTimeout(()=>{if(waiting){waiting=false;render()}},5000)}
+const HOST=()=>"julepakkeleg-"+(RUM||CODE);
+/* Beskeder sendes gennem PeerJS' gratis signalserver (websocket over 443), så det virker bag firewalls og på mobildata. */
+function relay(id,h){
+ let ws=null,hb=null,dead=false;const api={open:false,send(dst,data){if(ws&&ws.readyState===1)try{ws.send(JSON.stringify({type:"OFFER",dst,payload:{jp:data}}))}catch(e){}},close(){dead=true;try{ws.close()}catch(e){}}};
+ const go=()=>{if(dead)return;ws=new WebSocket("wss://0.peerjs.com/peerjs?key=peerjs&id="+encodeURIComponent(id)+"&token="+Math.random().toString(36).slice(2)+"&version=1.5.4");
+  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}
+   if(m.type==="OPEN"){api.open=true;clearInterval(hb);hb=setInterval(()=>{try{ws.send('{"type":"HEARTBEAT"}')}catch(x){}},5000);h.open&&h.open()}
+   else if(m.type==="ID-TAKEN"){h.taken&&h.taken()}
+   else if(m.type==="EXPIRE"){h.expire&&h.expire(m.src)}
+   else if(m.type==="OFFER"&&m.payload&&m.payload.jp)h.msg(m.src,m.payload.jp)};
+  ws.onclose=()=>{api.open=false;clearInterval(hb);if(dead)return;h.lost&&h.lost();setTimeout(go,2000)}};
+ go();return api}
+function updateOn(){if(role!=="host"||!S)return;const now=Date.now(),on=new Set();players.forEach((v,k)=>{if(now-v.seen>15000)players.delete(k);else if(typeof v.me==="number")on.add(v.me)});const arr=[...on].sort((a,b)=>a-b);if(JSON.stringify(arr)!==JSON.stringify(S.on||[])){S.on=arr;commit()}}
 function newCode(){const a="abcdefghjkmnpqrstuvwxyz23456789";let x="";for(let i=0;i<6;i++)x+=a[Math.floor(Math.random()*a.length)];return x}
+let hostOpened=false;
 function startHost(fresh){
- if(peer||typeof Peer==="undefined"){if(typeof Peer==="undefined"){roomState="none";render()}return}
- CODE=(!fresh&&ls.get("julepakkeleg-code"))||newCode();ls.set("julepakkeleg-code",CODE);
- roomState="wait";peer=new Peer("julepakkeleg-"+CODE);
- peer.on("open",()=>{roomState="on";drawQR();render()});
- peer.on("connection",onConn);
- peer.on("disconnected",()=>{roomState="off";render();setTimeout(()=>{try{peer.reconnect()}catch(e){}},2000)});
- peer.on("error",e=>{if(e&&e.type==="unavailable-id"){try{peer.destroy()}catch(x){}peer=null;startHost(true)}else if(e&&(e.type==="network"||e.type==="server-error"||e.type==="socket-error")){roomState="off";render()}});
+ if(link)return;
+ CODE=(!fresh&&ls.get("julepakkeleg-code"))||newCode();ls.set("julepakkeleg-code",CODE);roomState="wait";
+ link=relay("julepakkeleg-"+CODE,{
+  open(){hostOpened=true;roomState="on";drawQR();render();emitState()},
+  taken(){if(hostOpened)return;link.close();link=null;startHost(true)},
+  lost(){roomState="off";render()},
+  expire(src){players.delete(src);updateOn()},
+  msg(src,d){if(!d||typeof d!=="object")return;const isNew=!players.has(src);const p=players.get(src)||{n:0};p.seen=Date.now();if(typeof d.me==="number"||d.me===null)p.me=d.me;players.set(src,p);
+   if(isNew)link.send(src,{type:"state",s:wire()});
+   if(d.type==="req"&&typeof d.n==="number"&&d.n>p.n){p.n=d.n;handleReq(d.me,d)}updateOn()}});
 }
-let retry=null;
+let lastState=0;
 function startPlayer(){
- if(typeof Peer==="undefined"){roomState="none";render();return}
- const dial=()=>{if(!peer||peer.destroyed)return;if(conn&&conn.open)return;roomState=S?"off":"wait";render();
-  conn=peer.connect("julepakkeleg-"+RUM,{reliable:true});
-  conn.on("open",()=>{roomState="on";sentOnce=false;sendPresence();render()});
-  conn.on("data",d=>{if(d&&d.type==="state")onState(d.s)});
-  conn.on("close",()=>{roomState="off";render();clearTimeout(retry);retry=setTimeout(dial,2500)});
-  setTimeout(()=>{if(conn&&!conn.open){try{conn.close()}catch(e){}clearTimeout(retry);retry=setTimeout(dial,500)}},8000)};
- peer=new Peer();
- peer.on("open",dial);
- peer.on("disconnected",()=>{setTimeout(()=>{try{peer.reconnect()}catch(e){}},1500)});
- peer.on("error",e=>{if(e&&e.type==="peer-unavailable"){roomState=S?"off":"gone";render();clearTimeout(retry);retry=setTimeout(dial,4000)}});
- document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!(conn&&conn.open)){if(peer.disconnected)try{peer.reconnect()}catch(e){};dial()}});
+ roomState="wait";
+ link=relay("julepakkeleg-p-"+newCode()+newCode(),{
+  open(){sentOnce=true;sendPresence()},
+  lost(){roomState=S?"off":"wait";render()},
+  expire(){if(!S){roomState="gone";render()}},
+  msg(src,d){if(src!==HOST()||!d)return;if(d.type==="state"){lastState=Date.now();if(roomState!=="on"){roomState="on"}onState(d.s)}}});
+ setInterval(()=>{sendPresence();if(S&&roomState==="on"&&Date.now()-lastState>12000){roomState="off";render()}else if(!S&&roomState==="wait"&&link.open&&Date.now()>startT+8000){roomState="gone";render()}},4000);
+ document.addEventListener("visibilitychange",()=>{if(!document.hidden)sendPresence()});
 }
+const startT=Date.now();
 
 /* render */
 const tel=()=>{const n=(S.on||[]).length;return n+(n===1?" telefon":" telefoner")};
@@ -527,7 +534,7 @@ function decideRole(){
  drawQR();
 }
 let forceDemo=false;
-function loadLocal(){try{const j=JSON.parse(ls.get("julepakkeleg-v2"));if(j&&j.players){j.rolling=false;return j}}catch(e){}return sample()}
+function loadLocal(){try{const j=JSON.parse(ls.get("julepakkeleg-v2"));if(j&&j.players){j.rolling=false;j.on=[];return j}}catch(e){}return sample()}
 function setMode(m){if(RUM&&!forceDemo)m="phone";mode=m;document.querySelector(".seg").hidden=!!RUM;document.body.dataset.mode=m;document.querySelectorAll(".seg button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===m));const h=m==="tv"?"#storskaerm":m==="phone"?"#spiller":"#vaert";if(location.hash!==h)history.replaceState(null,"",h);$("pCap").textContent=m==="phone"?"Spillerens telefon":"Værtens kontrolpanel";decideRole();render();requestAnimationFrame(fit)}
 document.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{forceDemo=false;setMode(b.dataset.mode)});
 function modeFromHash(){const h=location.hash;return h==="#storskaerm"?"tv":(h==="#spiller"||h==="#telefon")?"phone":(h==="#vaert"||h==="#begge")?"both":(innerWidth>=900?"both":"phone")}
@@ -549,7 +556,7 @@ $("mute").onclick=e=>{e.stopPropagation();muted=!muted;render()};
 function fillSet(){$("setNames").value=S.players.map(p=>p.name).join("\n");$("setGifts").value=S.total;$("setMin").value=S.stealMin;$("setChance").value=String(S.chance)}
 $("newGame").onclick=()=>{const names=$("setNames").value.split("\n").map(s=>s.trim().slice(0,18)).filter(Boolean).slice(0,30);if(names.length<2){$("setNames").focus();return}const g=Math.max(1,Math.min(60,parseInt($("setGifts").value)||names.length));const m=Math.max(1,Math.min(30,parseInt($("setMin").value)||5));const on=S.on;S=fresh(names,g,parseFloat($("setChance").value)||.35,m);S.on=[];seenReq={};tab="vGame";commit()};
 setInterval(()=>{const d=new Date();$("clock").textContent=d.getHours()+":"+String(d.getMinutes()).padStart(2,"0");if(S&&S.phase==="steal"){if(role!=="player"&&Date.now()>S.timerEnd&&!S.pending&&!S.rolling){S.phase="done";log("Tiden er gået! Alle beholder det, de har.","card");commit()}else render()}},1000);
-setInterval(()=>{if(role==="host")emitState()},3000);
+setInterval(()=>{if(role==="host"){emitState();updateOn()}},4000);
 
 function connect(){if(RUM)startPlayer();else if(role==="host")startHost(false)}
 
