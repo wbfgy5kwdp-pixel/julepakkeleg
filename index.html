@@ -250,6 +250,7 @@ textarea{height:170px;resize:vertical}
 </main>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 {
 const RUM=new URLSearchParams(location.search).get("rum");let CODE=null,link=null;const players=new Map();
@@ -357,53 +358,50 @@ function handleReq(pl,q){
 
 /* gem, send og modtag */
 function wire(){const o={...S,sentAt:Date.now()};let j=JSON.stringify(o);if(j.length>3800){o.log=S.log.slice(0,4);j=JSON.stringify(o)}if(j.length>3800){o.log=[];}return o}
-function emitState(){if(role!=="host"||!link)return;const m={type:"state",s:wire()};players.forEach((v,src)=>link.send(src,m))}
+function emitState(){if(role!=="host"||!link)return;link.pub("down",{type:"state",s:wire()},true)}
 function commit(){if(role!=="player")ls.set("julepakkeleg-v2",JSON.stringify(S));emitState();render()}
 function onState(d){if(role!=="player")return;if(!d||!Array.isArray(d.players))return;clockOff=Date.now()-(+d.sentAt||Date.now());S=d;waiting=false;remap();render()}
 function remap(){if(!S)return;const old=me;if(myName){const i=S.players.findIndex(p=>p.name===myName);me=i>=0?i:null}else me=null;if(me!==old||!sentOnce){sentOnce=true;sendPresence()}}
 let sentOnce=false;
-function sendPresence(){if(role==="player"&&link)link.send(HOST(),{type:"hello",me})}
+function sendPresence(){if(role==="player"&&link)link.pub("up",{type:"hello",pid:PID,me})}
 let lastReq=null;
-function request(a,t){if(!link||me==null)return;reqN++;link.send(HOST(),{type:"req",me,n:reqN,a,t:t==null?null:t});waiting=true;render();setTimeout(()=>{if(waiting){waiting=false;render()}},5000)}
-const HOST=()=>"julepakkeleg-"+(RUM||CODE);
-/* Beskeder sendes gennem PeerJS' gratis signalserver (websocket over 443), så det virker bag firewalls og på mobildata. */
-function relay(id,h){
- let ws=null,hb=null,dead=false;const api={open:false,send(dst,data){if(ws&&ws.readyState===1)try{ws.send(JSON.stringify({type:"OFFER",dst,payload:{jp:data}}))}catch(e){}},close(){dead=true;try{ws.close()}catch(e){}}};
- const go=()=>{if(dead)return;ws=new WebSocket("wss://0.peerjs.com/peerjs?key=peerjs&id="+encodeURIComponent(id)+"&token="+Math.random().toString(36).slice(2)+"&version=1.5.4");
-  ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}
-   if(m.type==="OPEN"){api.open=true;clearInterval(hb);hb=setInterval(()=>{try{ws.send('{"type":"HEARTBEAT"}')}catch(x){}},5000);h.open&&h.open()}
-   else if(m.type==="ID-TAKEN"){h.taken&&h.taken()}
-   else if(m.type==="EXPIRE"){h.expire&&h.expire(m.src)}
-   else if(m.type==="OFFER"&&m.payload&&m.payload.jp)h.msg(m.src,m.payload.jp)};
-  ws.onclose=()=>{api.open=false;clearInterval(hb);if(dead)return;h.lost&&h.lost();setTimeout(go,2000)}};
- go();return api}
+function request(a,t){if(!link||me==null)return;reqN++;link.pub("up",{type:"req",pid:PID,me,n:reqN,a,t:t==null?null:t});waiting=true;render();setTimeout(()=>{if(waiting){waiting=false;render()}},5000)}
+const PID=Math.random().toString(36).slice(2,10);
+/* Live-beskeder går via en gratis, offentlig MQTT-server over websocket. Rummet er en tilfældig kode. */
+const BROKERS=["wss://broker.hivemq.com:8884/mqtt","wss://broker.emqx.io:8084/mqtt","wss://test.mosquitto.org:8081/mqtt"];
+function relay(code,h){
+ const base="julepakkeleg/v1/"+code+"/";let c=null,bi=0,fails=0;
+ const api={open:false,pub(t,d,keep){if(c&&c.connected)try{c.publish(base+t,JSON.stringify(d),{qos:0,retain:!!keep})}catch(e){}}};
+ const go=()=>{if(typeof mqtt==="undefined"){h.none&&h.none();return}
+  c=mqtt.connect(BROKERS[bi],{connectTimeout:7000,reconnectPeriod:2500,clean:true,clientId:"jpl_"+PID+"_"+Math.random().toString(36).slice(2,6)});
+  c.on("connect",()=>{fails=0;api.open=true;c.subscribe(base+h.sub,{qos:0});h.open&&h.open()});
+  c.on("message",(t,b)=>{let d;try{d=JSON.parse(b.toString())}catch(e){return}h.msg(d)});
+  c.on("close",()=>{if(api.open){api.open=false;h.lost&&h.lost()}if(++fails>=2&&!api.open){fails=0;bi=(bi+1)%BROKERS.length;try{c.end(true)}catch(e){}setTimeout(go,500)}});
+ };go();return api}
 function updateOn(){if(role!=="host"||!S)return;const now=Date.now(),on=new Set();players.forEach((v,k)=>{if(now-v.seen>15000)players.delete(k);else if(typeof v.me==="number")on.add(v.me)});const arr=[...on].sort((a,b)=>a-b);if(JSON.stringify(arr)!==JSON.stringify(S.on||[])){S.on=arr;commit()}}
 function newCode(){const a="abcdefghjkmnpqrstuvwxyz23456789";let x="";for(let i=0;i<6;i++)x+=a[Math.floor(Math.random()*a.length)];return x}
-let hostOpened=false;
-function startHost(fresh){
+const ss={get(k){try{return sessionStorage.getItem(k)}catch(e){return null}},set(k,v){try{sessionStorage.setItem(k,v)}catch(e){}}};
+function startHost(){
  if(link)return;
- CODE=(!fresh&&ls.get("julepakkeleg-code"))||newCode();ls.set("julepakkeleg-code",CODE);roomState="wait";
- link=relay("julepakkeleg-"+CODE,{
-  open(){hostOpened=true;roomState="on";drawQR();render();emitState()},
-  taken(){if(hostOpened)return;link.close();link=null;startHost(true)},
+ CODE=ss.get("julepakkeleg-code")||newCode();ss.set("julepakkeleg-code",CODE);roomState="wait";
+ link=relay(CODE,{sub:"up",
+  open(){roomState="on";drawQR();render();emitState()},
+  none(){roomState="none";render()},
   lost(){roomState="off";render()},
-  expire(src){players.delete(src);updateOn()},
-  msg(src,d){if(!d||typeof d!=="object")return;const isNew=!players.has(src);const p=players.get(src)||{n:0};p.seen=Date.now();if(typeof d.me==="number"||d.me===null)p.me=d.me;players.set(src,p);
-   if(isNew)link.send(src,{type:"state",s:wire()});
+  msg(d){if(!d||typeof d!=="object"||typeof d.pid!=="string")return;const p=players.get(d.pid)||{n:0};p.seen=Date.now();if(typeof d.me==="number"||d.me===null)p.me=d.me;players.set(d.pid,p);
    if(d.type==="req"&&typeof d.n==="number"&&d.n>p.n){p.n=d.n;handleReq(d.me,d)}updateOn()}});
 }
-let lastState=0;
+let lastState=0;const startT=Date.now();
 function startPlayer(){
  roomState="wait";
- link=relay("julepakkeleg-p-"+newCode()+newCode(),{
+ link=relay(RUM,{sub:"down",
   open(){sentOnce=true;sendPresence()},
+  none(){roomState="none";render()},
   lost(){roomState=S?"off":"wait";render()},
-  expire(){if(!S){roomState="gone";render()}},
-  msg(src,d){if(src!==HOST()||!d)return;if(d.type==="state"){lastState=Date.now();if(roomState!=="on"){roomState="on"}onState(d.s)}}});
- setInterval(()=>{sendPresence();if(S&&roomState==="on"&&Date.now()-lastState>12000){roomState="off";render()}else if(!S&&roomState==="wait"&&link.open&&Date.now()>startT+8000){roomState="gone";render()}},4000);
+  msg(d){if(d&&d.type==="state"){lastState=Date.now();roomState="on";onState(d.s)}}});
+ setInterval(()=>{sendPresence();if(S&&roomState==="on"&&Date.now()-lastState>14000){roomState="off";render()}else if(!S&&roomState==="wait"&&link.open&&Date.now()>startT+9000){roomState="gone";render()}},4000);
  document.addEventListener("visibilitychange",()=>{if(!document.hidden)sendPresence()});
 }
-const startT=Date.now();
 
 /* render */
 const tel=()=>{const n=(S.on||[]).length;return n+(n===1?" telefon":" telefoner")};
@@ -528,7 +526,7 @@ function decideRole(){
  if(role!==old){
   if(role==="player"){S=null;primed=false;myName=ls.get("julepakkeleg-me")||"";me=null}
   else if(old==="player"||!S){S=loadLocal();primed=false}
-  if(role==="host")startHost(false);
+  if(role==="host")startHost();
   emitState();
  }
  drawQR();
@@ -558,7 +556,7 @@ $("newGame").onclick=()=>{const names=$("setNames").value.split("\n").map(s=>s.t
 setInterval(()=>{const d=new Date();$("clock").textContent=d.getHours()+":"+String(d.getMinutes()).padStart(2,"0");if(S&&S.phase==="steal"){if(role!=="player"&&Date.now()>S.timerEnd&&!S.pending&&!S.rolling){S.phase="done";log("Tiden er gået! Alle beholder det, de har.","card");commit()}else render()}},1000);
 setInterval(()=>{if(role==="host"){emitState();updateOn()}},4000);
 
-function connect(){if(RUM)startPlayer();else if(role==="host")startHost(false)}
+function connect(){if(RUM)startPlayer();else if(role==="host")startHost()}
 
 function start(data){
  buildDie($("pDie"));buildDie($("tDie"));
